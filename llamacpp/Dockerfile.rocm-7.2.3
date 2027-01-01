@@ -37,17 +37,24 @@ ENV ROCM_PATH=/opt/rocm \
 
 # llama.cpp
 WORKDIR /opt/llama.cpp
-ARG REPO=https://github.com/ggerganov/llama.cpp.git
-ARG BRANCH=master
-RUN git clone -b ${BRANCH} --single-branch --recursive ${REPO} .
+ARG REPO=https://github.com/ggml-org/llama.cpp.git
+# Revert the HIP host-buffer path that can corrupt output on gfx1151 (#28604).
+ARG LLAMA_CPP_REV=d4389a4dd920d24c9592f1dc3badbd69be23bd09
+RUN git init \
+  && git remote add origin "${REPO}" \
+  && git fetch --depth 1 origin "${LLAMA_CPP_REV}" \
+  && git checkout --detach FETCH_HEAD
 
 COPY llama-grammar.patch /tmp/llama-grammar.patch
 
+# Match LLAMA_CPP_REV's release for UI assets. A shallow clone reports build 1.
+ARG LLAMA_BUILD_NUMBER=10865
 # build
 RUN git clean -xdf \
-  && git submodule update --recursive \
+  && git submodule update --init --recursive \
   && patch -p1 < /tmp/llama-grammar.patch \
   && cmake -S . -B build \
+  -DLLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER} \
   -DGGML_HIP=ON \
   -DCMAKE_HIP_FLAGS="--rocm-path=/opt/rocm -mllvm --amdgpu-unroll-threshold-local=600" \
   -DAMDGPU_TARGETS=gfx1151 \

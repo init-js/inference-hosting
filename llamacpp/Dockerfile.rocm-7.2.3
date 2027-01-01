@@ -45,7 +45,8 @@ RUN git init \
   && git fetch --depth 1 origin "${LLAMA_CPP_REV}" \
   && git checkout --detach FETCH_HEAD
 
-COPY llama-grammar.patch /tmp/llama-grammar.patch
+# Backport PR #35282 so Codex can send IDE context without a call ID.
+COPY llama-grammar.patch responses-35282.patch /tmp/
 
 # Match LLAMA_CPP_REV's release for UI assets. A shallow clone reports build 1.
 ARG LLAMA_BUILD_NUMBER=10865
@@ -53,6 +54,7 @@ ARG LLAMA_BUILD_NUMBER=10865
 RUN git clean -xdf \
   && git submodule update --init --recursive \
   && patch -p1 < /tmp/llama-grammar.patch \
+  && git apply /tmp/responses-35282.patch \
   && cmake -S . -B build \
   -DLLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER} \
   -DGGML_HIP=ON \

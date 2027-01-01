@@ -1,0 +1,144 @@
+Backport https://github.com/ggml-org/llama.cpp/pull/35282 by Syraxius (5a04dd3b919f60149e2e1f914a2ee37a802c7d8f).
+Includes input_image conversion required by the upstream paired-output test.
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index f27c91e..0bd4a49 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -1883,6 +1883,62 @@ static void test_convert_responses_to_chatcmpl() {
+         assert_equals(std::string("You are a helpful assistant."), sys_msg.at("content").get<std::string>());
+     }
+ 
++    // A named standalone output is external context, even before the first user turn.
++    {
++        const json input = json::parse(R"({
++            "input": [
++                {"type": "function_call_output", "namespace": "agent", "name": "ide_context", "output": "open file"},
++                {"type": "message", "role": "user", "content": "Hi"},
++                {"type": "function_call_output", "name": "notifications", "call_id": null,
++                 "output": [{"type": "input_text", "text": "notification"}]},
++                {"type": "function_call_output", "name": "other", "call_id": "", "output": "standalone output"},
++                {"type": "function_call", "name": "paired", "call_id": "call_paired", "arguments": "{}"},
++                {"type": "function_call_output", "name": "paired", "call_id": "call_paired",
++                 "output": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}
++            ]
++        })");
++
++        const json result = server_chat_convert_responses_to_chatcmpl(input);
++        const auto & messages = result.at("messages");
++        assert_equals((size_t)6, messages.size());
++        assert_equals(std::string("agent"), messages[0].at("namespace").get<std::string>());
++        assert_equals(std::string("tool"), messages[0].at("role").get<std::string>());
++        assert_equals(std::string("ide_context"), messages[0].at("name").get<std::string>());
++        assert_equals(false, messages[0].contains("tool_call_id"));
++        assert_equals(std::string("open file"), messages[0].at("content").get<std::string>());
++        assert_equals(std::string("user"), messages[1].at("role").get<std::string>());
++        assert_equals(std::string("notifications"), messages[2].at("name").get<std::string>());
++        assert_equals(std::string("text"), messages[2].at("content")[0].at("type").get<std::string>());
++        assert_equals(false, messages[2].contains("tool_call_id"));
++        assert_equals(std::string("other"), messages[3].at("name").get<std::string>());
++        assert_equals(false, messages[3].contains("tool_call_id"));
++        assert_equals(std::string("call_paired"), messages[4].at("tool_calls")[0].at("id").get<std::string>());
++        assert_equals(std::string("call_paired"), messages[5].at("tool_call_id").get<std::string>());
++        assert_equals(false, messages[5].contains("name"));
++        const auto & image = messages[5].at("content")[0].at("image_url");
++        assert_equals(std::string("data:image/png;base64,AAAA"), image.at("url").get<std::string>());
++    }
++
++    // Reject unidentifiable results and malformed IDs, even if a name is present.
++    {
++        const json items = json::parse(R"([
++            {"type": "function_call_output", "output": "no name"},
++            {"type": "function_call_output", "call_id": "", "output": "empty id without a name"},
++            {"type": "function_call_output", "name": "", "call_id": null, "output": "empty name"},
++            {"type": "function_call_output", "name": 123, "output": "invalid name"},
++            {"type": "function_call_output", "name": "notifications", "call_id": 42, "output": "invalid id"}
++        ])");
++        for (const json & item : items) {
++            bool threw = false;
++            try {
++                server_chat_convert_responses_to_chatcmpl({{"input", json::array({item})}});
++            } catch (const std::invalid_argument &) {
++                threw = true;
++            }
++            assert_equals(true, threw);
++        }
++    }
++
+     // Test with max_output_tokens conversion
+     {
+         json input = json::parse(R"({
+diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index a6fe3c6..4d23c02 100644
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -188,32 +188,51 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+                         {"tool_calls", json::array({tool_call})}
+                     });
+                 }
+-            } else if (exists_and_is_string(item, "call_id") &&
+-                (exists_and_is_string(item, "output") || exists_and_is_array(item, "output")) &&
+-                exists_and_is_string(item, "type") &&
+-                item.at("type") == "function_call_output"
++            } else if (exists_and_is_string(item, "type") &&
++                item.at("type") == "function_call_output" &&
++                (exists_and_is_string(item, "output") || exists_and_is_array(item, "output"))
+             ) {
+                 // #responses_create-input-input_item_list-item-function_tool_call_output
+-                if (item.at("output").is_string()) {
+-                    chatcmpl_messages.push_back(json {
+-                        {"content",      item.at("output")},
+-                        {"role",         "tool"},
+-                        {"tool_call_id", item.at("call_id")},
+-                    });
++                json message = {{"role", "tool"}};
++                const json & call_id = item["call_id"];
++                if (call_id.is_string() && call_id != "") {
++                    message["tool_call_id"] = call_id;
++                } else if ((call_id.is_null() || call_id == "") &&
++                           exists_and_is_string(item, "name") && item.at("name") != "") {
++                    // Standalone tool outputs have a name but no preceding function call.
++                    message["name"] = item.at("name");
++                    if (exists_and_is_string(item, "namespace")) {
++                        message["namespace"] = item.at("namespace");
++                    }
+                 } else {
+-                    json chatcmpl_outputs = item.at("output");
++                    throw std::invalid_argument("Function call output requires a valid 'call_id' or standalone 'name'");
++                }
++
++                json & chatcmpl_outputs = item.at("output");
++                if (chatcmpl_outputs.is_array()) {
+                     for (json & chatcmpl_output : chatcmpl_outputs) {
+-                        if (!chatcmpl_output.contains("type") || chatcmpl_output.at("type") != "input_text") {
+-                            throw std::invalid_argument("Output of tool call should be 'Input text'");
++                        if (!chatcmpl_output.contains("type")) {
++                            throw std::invalid_argument("Output of tool call missing 'type' field");
++                        }
++                        const auto type = chatcmpl_output.at("type");
++                        if (type != "input_text" && type != "input_image") {
++                            throw std::invalid_argument("Output of tool call should be 'Input text' or 'Input image'");
++                        }
++                        if (type == "input_text") {
++                            chatcmpl_output["type"] = "text";
++                        } else if (type == "input_image") {
++                            if (!chatcmpl_output.contains("image_url")) {
++                                throw std::invalid_argument("'image_url' is required");
++                            }
++                            chatcmpl_output["type"] = "image_url";
++                            chatcmpl_output["image_url"] = json {
++                                {"url", chatcmpl_output.at("image_url")}
++                            };
+                         }
+-                        chatcmpl_output["type"] = "text";
+                     }
+-                    chatcmpl_messages.push_back(json {
+-                        {"content",      chatcmpl_outputs},
+-                        {"role",         "tool"},
+-                        {"tool_call_id", item.at("call_id")},
+-                    });
+                 }
++                message["content"] = std::move(chatcmpl_outputs);
++                chatcmpl_messages.push_back(std::move(message));
+             } else if (exists_and_is_array(item, "summary") &&
+                 exists_and_is_string(item, "type") &&
+                 item.at("type") == "reasoning") {

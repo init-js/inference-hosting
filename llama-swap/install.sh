@@ -1,34 +1,28 @@
 #!/bin/bash
+set -euo pipefail
 
-if [[ $EUID -ne 0 ]]; then
-    echo "This script must be run as root." >&2
+usage() {
+    cat <<'EOF'
+Usage: install.sh [--scripts-only | --check | --help]
+
+  No arguments    Build and install llama-swap, scripts and systemd units (root).
+  --scripts-only  Update both helper scripts and refresh config.yaml (root).
+  --check         Validate templates and generated config without installing.
+  -h, --help      Show this help.
+EOF
+}
+
+if (( $# > 1 )); then usage >&2; exit 2; fi
+mode=${1:-full}
+case "$mode" in
+    -h|--help) usage; exit 0 ;;
+    full|--scripts-only|--check) ;;
+    *) usage >&2; exit 2 ;;
+esac
+if [[ "$mode" != --check && $EUID -ne 0 ]]; then
+    echo "Installation requires root. Use --check for validation only." >&2
     exit 1
 fi
-
-set -exuo pipefail
-t=$(mktemp -d)
-
-trap 'rm -rf -- "$t" || :' EXIT
-
-cd $t
-git clone https://github.com/mostlygeek/llama-swap.git
-cd llama-swap
-docker run --rm \
-  -e HOST_UID="$(id -u)" \
-  -e HOST_GID="$(id -g)" \
-  -v "$PWD:/src" \
-  -w /src \
-  golang:1.26.1-bookworm \
-  bash -c '
-    apt-get update &&
-    apt-get install -y curl make git ca-certificates &&
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - &&
-    apt-get install -y nodejs &&
-    node --version &&
-    go version &&
-    git config --global --add safe.directory /src &&
-    make linux-amd64
-  '
 
 LLAMASWAPD=/usr/local/bin/llama-swap
 LLAMASWAPCTL=/usr/local/sbin/llama-swap-ctl
@@ -40,52 +34,83 @@ LLAMASWAP_BIND=0.0.0.0:8080
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="$(realpath "$HERE/../llamacpp/compose.yaml")"
 MODELS_INI="$(realpath "$HERE/../llamacpp/presets/models.ini")"
+t=$(mktemp -d)
+trap 'rm -rf -- "$t"' EXIT
 
-mkdir -p -- "$LLAMASWAP_ETC"
-chown root:llamaswap -- "$LLAMASWAP_ETC"
-chmod 755 -- "$LLAMASWAP_ETC"
+build_router() (
+    cd "$t"
+    git clone https://github.com/mostlygeek/llama-swap.git
+    cd llama-swap
+    docker run --rm \
+      -e HOST_UID="$(id -u)" \
+      -e HOST_GID="$(id -g)" \
+      -v "$PWD:/src" \
+      -w /src \
+      golang:1.26.1-bookworm \
+      bash -c '
+        apt-get update &&
+        apt-get install -y curl make git ca-certificates &&
+        curl -fsSL https://deb.nodesource.com/setup_22.x | bash - &&
+        apt-get install -y nodejs &&
+        node --version &&
+        go version &&
+        git config --global --add safe.directory /src &&
+        make linux-amd64
+      '
+)
 
-
-install -m 755 \
-    build/llama-swap-* \
-    "$LLAMASWAPD"
-
-
-if ! id llamaswap &>/dev/null; then
-    useradd \
-        --system \
-        --home-dir "$LLAMASWAP_HOME" \
-        --shell /usr/sbin/nologin \
-        llamaswap
-fi
-install -d \
-    -o llamaswap \
-    -g llamaswap \
-    -m 750 \
-    "$LLAMASWAP_HOME"
-
-
-
-
-# install scripts
+# Stage the same scripts for validation and installation.
 for template in "$HERE/templates/"*.in; do
-  outbin="/usr/local/sbin/$(basename "$template" .in)"
-  sed -e "s|@@COMPOSE_FILE@@|$COMPOSE_FILE|g" \
-      -e "s|@@MODELS_INI@@|$MODELS_INI|g" \
-      -e "s|@@LLAMASWAPCTL@@|$LLAMASWAPCTL|g" \
-      -e "s|@@LLAMASWAP_CONFIG@@|$LLAMASWAP_CONFIG|g" \
-      "$template" > "$outbin"
-  chown root:root "$outbin"
-  chmod 755 "$outbin"
+    script="$t/$(basename "$template" .in)"
+    sed -e "s|@@COMPOSE_FILE@@|$COMPOSE_FILE|g" \
+        -e "s|@@MODELS_INI@@|$MODELS_INI|g" \
+        -e "s|@@LLAMASWAPCTL@@|$LLAMASWAPCTL|g" \
+        -e "s|@@LLAMASWAP_CONFIG@@|$LLAMASWAP_CONFIG|g" \
+        "$template" > "$script"
+    bash -n "$script"
 done
 
-# refresh the config now
-/usr/local/sbin/llama-config-refresh
+router="$LLAMASWAPD"
+if [[ "$mode" == full ]]; then
+    build_router
+    binaries=("$t"/llama-swap/build/llama-swap-*)
+    if (( ${#binaries[@]} != 1 )) || [[ ! -x ${binaries[0]} ]]; then
+        echo "Expected exactly one executable llama-swap build." >&2
+        exit 1
+    fi
+    router="${binaries[0]}"
+fi
+bash "$t/llama-config-refresh" --stdout > "$t/config.yaml"
+"$router" -config "$t/config.yaml" -validate
+if [[ "$mode" == --check ]]; then exit 0; fi
 
+if [[ "$mode" == full ]]; then
+    if ! id llamaswap &>/dev/null; then
+        useradd \
+            --system \
+            --home-dir "$LLAMASWAP_HOME" \
+            --shell /usr/sbin/nologin \
+            llamaswap
+    fi
+    install -d \
+        -o llamaswap \
+        -g llamaswap \
+        -m 750 \
+        "$LLAMASWAP_HOME"
+    install -d -o root -g llamaswap -m 755 "$LLAMASWAP_ETC"
+    install -m 755 "$router" "$LLAMASWAPD"
+elif [[ ! -d "$LLAMASWAP_ETC" ]] || ! id llamaswap &>/dev/null; then
+    echo "Run the full installation first." >&2
+    exit 1
+fi
+
+install -o root -g root -m 755 "$t/llama-swap-ctl" "$t/llama-config-refresh" /usr/local/sbin/
+/usr/local/sbin/llama-config-refresh
+if [[ "$mode" == --scripts-only ]]; then exit 0; fi
 
 # let llamaswap sudo that control script
 SUDOERS_FILE=/etc/sudoers.d/llama-swap
-tmp="$(mktemp)"
+tmp="$t/sudoers"
 cat > "$tmp" <<EOF
 llamaswap ALL=(root) NOPASSWD: ${LLAMASWAPCTL}
 EOF

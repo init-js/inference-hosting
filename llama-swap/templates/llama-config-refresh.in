@@ -1,18 +1,12 @@
 #!/bin/bash
 
-set -exuo pipefail
+set -euo pipefail
 
 LLAMASWAP_CONFIG=@@LLAMASWAP_CONFIG@@
 LLAMASWAPCTL=@@LLAMASWAPCTL@@
 MODELS_INI=@@MODELS_INI@@
 
-LLAMASWAP_ETC=$(dirname "$LLAMASWAP_CONFIG")
-
-#
-# write config.yaml
-#
-
-{
+render_config() {
     cat <<'EOF'
 
 #
@@ -34,12 +28,42 @@ EOF
             sub(/\][[:space:]]*$/, "", name)
 
             print "  " name ":"
+            # Presets ending in -fast stay loaded alongside the regular models.
+            if (name ~ /-fast$/) {
+                fast = fast separator name
+                separator = ", "
+                print "    ttl: 0"
+            }
             print "    proxy: \"http://127.0.0.1:${PORT}\""
             print "    cmd: \"sudo -n '"$LLAMASWAPCTL"' start " name " ${PORT}\""
             print "    cmdStop: \"sudo -n '"$LLAMASWAPCTL"' stop " name " ${PORT}\""
         }
+        END {
+            if (fast) {
+                print "hooks:"
+                print "  on_startup:"
+                print "    preload: [" fast "]"
+                print "routing:"
+                print "  router:"
+                print "    use: group"
+                print "    settings:"
+                print "      groups:"
+                print "        auxiliary:"
+                print "          members: [" fast "]"
+                print "          persistent: true"
+                print "          swap: false"
+                print "          exclusive: false"
+            }
+        }
     ' "$MODELS_INI"
-} > "$LLAMASWAP_CONFIG"
+}
+
+if [[ ${1:-} == --stdout ]]; then
+    render_config
+    exit 0
+fi
+
+render_config > "$LLAMASWAP_CONFIG"
 
 chown root:llamaswap "$LLAMASWAP_CONFIG"
 chmod 444 "$LLAMASWAP_CONFIG"
